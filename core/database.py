@@ -27,15 +27,16 @@ class ProductDB:
         # 增加了 asset_class 和 sub_class，方便后续做 Brinson 归因
         self.cursor.execute(f'''
             CREATE TABLE IF NOT EXISTS {product_name}_daily_holdings (
-                date TEXT,
-                ticker TEXT,
-                name TEXT,
-                market_value REAL,
-                weight REAL,
-                daily_pnl REAL,
-                asset_class TEXT,
-                asset_type TEXT,
-                PRIMARY KEY (date, ticker)
+                date TEXT,                      -- 交易日 (如: 20260303)
+                ticker TEXT,                    -- 标的代码 (如: AU2604 SQ)
+                long_short TEXT,                -- 多空 (如: LONG, SHORT)
+                name TEXT,                      -- 标的名称 (如: AU2604 SQ)
+                market_value REAL,              -- 持仓市值
+                weight REAL,                    -- 持仓权重
+                daily_pnl REAL,                 -- 每日盈亏
+                asset_class TEXT,               -- 资产类别 (如: 权益、债券、商品、其他)
+                asset_type TEXT,                -- 资产类型 (如: 公募基金、私募基金、回购、期货期权)
+                PRIMARY KEY (date, ticker, long_short)
             )
         ''')
 
@@ -188,14 +189,19 @@ class AgentDB:
 product_db = ProductDB()
 # product_db.create_table("hengyi")
 # product_db.create_xtrade_table("hengyi")
-# product_db.print_table_preview("hengyi_fund_stats")
-# product_db.print_table_preview("hengyi_daily_holdings")
 # product_db.print_table_preview("hengyi_xtrade_daily_holdings")
 
 # db.print_table_preview("fund_stats")
 # db.print_table_preview("daily_holdings")
 #
-arg = f"SELECT * FROM hengyi_xtrade_daily_holdings WHERE m_strTradeDate = 20260303 "
-df = product_db.select_table(arg)
-df.to_excel("hengyi_xtrade_daily_holdings.xlsx")
+# arg = f" DELETE FROM hengyi_xtrade_daily_holdings "
+# product_db.execute(arg)
+
+# arg = "DROP TABLE hengyi_daily_holdings "
+# product_db.execute(arg)
+# product_db.create_table("hengyi")
+# product_db.print_table_preview("hengyi_daily_holdings")
+
+# df = product_db.select_table(arg)
+# df.to_excel("hengyi_xtrade_daily_holdings.xlsx")
 # # a = 1

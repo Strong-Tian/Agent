@@ -1,9 +1,7 @@
 import os.path
-
-import pandas as pd
-
+import re
+import numpy as np
 from core.database import *
-from datetime import datetime, date
 
 
 def clean_ticker(ticker):
@@ -21,32 +19,67 @@ def clean_attr_ticker(ticker):
     return t
 
 
-def get_asset_type_and_class(val):
-    vals = str(val).split('.')
-    if vals[0] == "1105":
-        asset_type = "公募基金"
-        if vals[-1][-3:] == "OTC":
+def get_asset_type_and_class(s: pd.Series):
+    val, ticker = s.values
+    if isinstance(val, str): # val 不是 nan
+        # 当日收盘仍有的持仓
+        vals = str(val).split('.')
+        if vals[0] == "1105":
+            asset_type = "公募基金"
+            # 假设OTC公募基金都是债权类，i.e.货币基金
+            if vals[-1][-3:] == "OTC":
+                asset_class = "债券"
+            # 假设场内公募基金都是权益类，i.e. ETF基金
+            else:
+                asset_class = "权益"
+        elif vals[0] == "1108":
+            asset_type = "私募基金"
+            asset_class = "其他"
+        elif vals[0] == "1202":
+            asset_type = "回购"
             asset_class = "债券"
+        elif vals[0] == "3102":
+            asset_type = "期货期权"
+            ticker = vals[-1]
+            exchange = str(ticker).split(' ')[-1].strip()
+            if exchange in ["SQ", "SC", "DCE", "CZC", "GEX"]:
+                asset_class = "商品"
+            elif ticker[:2] in ["IH", "IF", "IC", "IM"]:
+                asset_class = "权益"
+            else:
+                asset_class = "债券"
         else:
-            asset_class = "权益"
-    elif vals[0] == "1108":
-        asset_type = "私募基金"
-        asset_class = "其他"
-    elif vals[0] == "1202":
-        asset_type = "回购"
-        asset_class = "债券"
-    elif vals[0] == "3102":
-        asset_type = "期货期权"
-        ticker = vals[-1]
-        exchange = str(ticker).split(' ')[-1].strip()
-        if exchange in ["SQ", "SC", "DCE", "CZC", "GEX"]:
-            asset_class = "商品"
-        elif ticker[:2] in ["IH", "IF", "IC", "IM"]:
-            asset_class = "权益"
-        else:
-            asset_class = "债券"
+            raise NotImplemented(f"输入资产代码{val}上不支持")
     else:
-        raise NotImplemented(f"输入资产代码{val}上不支持")
+        # 当日平仓的持仓
+        vals = str(ticker).split(' ')
+        if vals[1] == "OTC":
+            # 场外基金
+            pattern = r'^\d{6}$' # 6位数字
+            if re.fullmatch(pattern, vals[0]):
+                asset_class = "债券"
+                asset_type = "公募基金"
+            else:
+                asset_class = "其他"
+                asset_type = "私募基金"
+        elif vals[1] in ["SH", "SZ"]:
+            # 证券交易所
+            if vals[0] in ["204001", "204002"]:
+                asset_type = "回购"
+                asset_class = "债券"
+            else:
+                asset_class = "权益"
+                asset_type = "公募基金"
+        else:
+            # 期货交易所
+            asset_type = "期货期权"
+            if vals[1] == "CFX": # 中金所
+                if vals[0][:2] in ["IH", "IF", "IC", "IM"]:
+                    asset_class = "权益"
+                else:
+                    asset_class = "债券"
+            else:
+                asset_class = "商品"
 
     return asset_type, asset_class
 
@@ -96,19 +129,20 @@ def process_daily_data(report_date: pd.Timestamp, product_name: str):
 
     # 获取需要的数据列 (使用 iloc 索引以避免表头层级名字变动带来的报错)
     df_val = df_val[df_val['科目代码'].astype(str).str.count(r'\.') == 3]
-
+    # 提取第三位是01的行，02对于期货是冲抵需要剔除
+    df_val = df_val[df_val['科目代码'].astype(str).str.split('.').str[2] == '01']
     # 剔除结算备付金 1021，应收股利 1203，应付税费 2221， 清算资金往来 3003
     df_val = df_val[~(df_val['科目代码'].astype(str).str[:4].isin(["1021", "1203", "2221", "3003"]))]
 
-    df_val['ticker'] = df_val.iloc[:, 0].apply(clean_ticker)
-    df_val['name'] = df_val.iloc[:, 1]
+    df_val['ticker'] = df_val["科目代码"].apply(clean_ticker)
+    df_val['name'] = df_val["科目名称"]
 
     # 第10列是市值(原币)，第11列是市值(本币)，第12列是市值占比
     df_val['market_value'] = pd.to_numeric(df_val.iloc[:, 11], errors='coerce').fillna(
         pd.to_numeric(df_val.iloc[:, 10], errors='coerce'))
+    df_val['long_short'] = df_val['market_value'].apply(lambda x: 'LONG' if x > 0 else 'SHORT')
     df_val['weight'] = pd.to_numeric(df_val.iloc[:, 12], errors='coerce')
-
-    df_val[['asset_type', 'asset_class']] = df_val.iloc[:, 0].apply(get_asset_type_and_class).apply(pd.Series)
+    df_val['item_code'] = df_val["科目代码"]
 
     # ---------------------------------------------------------
     # 3. 读取衡益归因文件并转换 Excel 日期
@@ -131,12 +165,16 @@ def process_daily_data(report_date: pd.Timestamp, product_name: str):
     # 4. 双表精准 Merge (合并)
     # ---------------------------------------------------------
     merged_df = pd.merge(
-        df_val[['ticker', 'name', 'market_value', 'weight', 'asset_type', 'asset_class']],
+        df_val[['科目代码', 'ticker', 'name', 'long_short', 'market_value', 'weight']],
         attr_for_date[['ticker', 'daily_pnl']],
         on='ticker',
-        how='left'
+        how='right'
     )
-    merged_df['daily_pnl'] = merged_df['daily_pnl'].fillna(0) # 没有pnl的资产会在衡益归因里缺失，填充为零
+    merged_df[['asset_type', 'asset_class']] = merged_df[["科目代码", "ticker"]].apply(get_asset_type_and_class, axis=1).apply(pd.Series)
+
+    # 期货、期权资产可能同一天同一个标的同时存在多空头寸，pnl假设记在第一次出现处（多头处）
+    merged_df.loc[merged_df.groupby('ticker').cumcount() > 0, 'daily_pnl'] = 0
+
     merged_df['date'] = report_date.strftime('%Y-%m-%d')
 
     # ---------------------------------------------------------
@@ -153,7 +191,7 @@ def process_daily_data(report_date: pd.Timestamp, product_name: str):
     product_db.upsert_to_sqlite(stats_data, f'{product_name}_fund_stats')
 
     # 5.2 写入持仓和归因明细
-    holdings_to_save = merged_df[['date', 'ticker', 'name', 'market_value', 'weight', 'daily_pnl', 'asset_type', 'asset_class']]
+    holdings_to_save = merged_df[['date', 'ticker',  'long_short', 'name', 'market_value', 'weight', 'daily_pnl', 'asset_class', 'asset_type']]
     product_db.upsert_to_sqlite(holdings_to_save, f'{product_name}_daily_holdings')
 
     print(f"✅ 成功导入 {report_date} 数据：")
@@ -182,5 +220,4 @@ df_attr['date_str'] = df_attr['date_obj'].dt.strftime('%Y-%m-%d')
 # 估值表数据的处理，填充 daily_holding, fund_stats 两张表
 all_trading_dates = df_attr['date_obj'].unique().tolist()
 
-
-process_daily_data(pd.Timestamp("2026-03-03"), product_name="hengyi")
+# process_daily_data(pd.Timestamp("2026-03-03"), product_name="hengyi")
