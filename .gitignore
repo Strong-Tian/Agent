@@ -28,3 +28,31 @@ yarn-error.log*
 .env
 .env.local
 .env.auth
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 编译文件
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Conda 环境
+env/
+venv/
+ENV/

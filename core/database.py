@@ -168,6 +168,16 @@ class AgentDB:
                         content TEXT
                     )
                 ''')
+                
+        # 新增研究知识库表
+        self.cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS research_kb (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp DATETIME DEFAULT (datetime('now', 'localtime')),
+                        source_url TEXT,
+                        summary TEXT
+                    )
+                ''')
 
         self.conn.commit()
         print("数据库初始化成功, chat_history 表已就绪。")
@@ -184,6 +194,13 @@ class AgentDB:
         df = pd.read_sql(query, self.conn)
         # 因为是倒序读取，返回给 UI 前需要翻转回来
         return df.iloc[::-1].to_dict('records')
+        
+    def insert_knowledge(self, source_url: str, summary: str):
+        """写入研报一句话总结到知识库"""
+        query = "INSERT INTO research_kb (source_url, summary) VALUES (?, ?)"
+        self.cursor.execute(query, (source_url, summary))
+        self.conn.commit()
+        print(f"✅ 知识库已收录来自 {source_url} 的总结。")
 
 
 product_db = ProductDB()

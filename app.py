@@ -1,217 +1,162 @@
 import streamlit as st
 import pandas as pd
-import plotly.express as px
 import os
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from database import product_db
-from agent_skills import get_current_datetime, fetch_financial_data
+
+from core.database import product_db
+from skills.agent_skills import get_current_datetime, fetch_financial_data, scrape_and_summarize_report
 
 # 加载环境变量
 load_dotenv()
 
 # --- 页面全局配置 ---
-# 开启 wide 模式以支持 50/50 分屏
-st.set_page_config(page_title="衡益1号 投研工作台", layout="wide", page_icon="📈")
+st.set_page_config(page_title="AI 投研助手", layout="centered", page_icon="🤖")
+
+# --- 定制化 CSS ---
+st.markdown("""
+<style>
+/* 整个页面的背景和字体优化 */
+.stApp {
+    font-family: 'Inter', 'Roboto', sans-serif;
+    background-color: #f8f9fa;
+}
+
+/* 顶部标题样式 */
+h1 {
+    color: #1a1a1a;
+    font-weight: 700;
+    text-align: center;
+    background: -webkit-linear-gradient(45deg, #1f4037, #99f2c8); /* 柔和的高层级金融感渐变 */
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    padding-bottom: 5px;
+}
+
+/* 副标题居中拉宽 */
+[data-testid="stCaptionContainer"] {
+    text-align: center;
+    font-size: 1.1rem;
+    margin-bottom: 30px;
+    color: #6c757d;
+}
+
+/* 聊天消息气泡样式增强：玻璃拟物化与投影 */
+[data-testid="stChatMessage"] {
+    background-color: #ffffff;
+    border-radius: 12px;
+    padding: 10px 15px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.03);
+    margin-bottom: 12px;
+    border: 1px solid rgba(0,0,0,0.02);
+    transition: transform 0.2s ease-in-out;
+}
+[data-testid="stChatMessage"]:hover {
+    transform: translateY(-2px);
+}
+
+/* 输入框底部装饰 */
+[data-testid="stChatInput"] {
+    box-shadow: 0 -4px 12px rgba(0,0,0,0.03) !important;
+    border-radius: 12px !important;
+}
+
+/* 隐藏无关侧边栏的折叠按钮，实现真正的满屏或者居中沉浸 */
+[data-testid="collapsedControl"] {
+    display: none;
+}
+</style>
+""", unsafe_allow_html=True)
+
+st.title("🤖 智能投研 Agent")
+st.caption("我是你的金融投研助手。我可以随时调用技能库为你查询客观数据并协助投研。")
 
 # ==========================================
-# 极左侧导航栏 (利用 Sidebar 实现竖向切换)
+# 状态初始化
 # ==========================================
-st.sidebar.title("🏮 工作台")
-st.sidebar.caption(f"📂 {os.getcwd()}")
-st.sidebar.markdown("---")
+if "gemini_client" not in st.session_state:
+    st.session_state.gemini_client = genai.Client()
 
-# 竖向排列的 Tab 切换
-selected_tab = st.sidebar.radio(
-    "导航面板",
-    [
-        "📈 产品看板",
-        "🗄️ 数据集",
-        "📚 知识库",
-        "🛠️ 技能库"
-    ],
-    label_visibility="collapsed"  # 隐藏标题，让外观更像纯粹的菜单
-)
-
-st.sidebar.markdown("---")
-st.sidebar.caption("Agent Status: Online 🟢")
-
-# ==========================================
-# 核心布局：左右 50/50 分屏
-# ==========================================
-col_left, col_right = st.columns([1, 1], gap="large")
-
-with col_left:
-    # ---------------------------------
-    # Tab 1: 产品看板 (带专属控制台)
-    # ---------------------------------
-    if selected_tab == "📈 产品看板":
-        st.title("投资组合总览")
-
-        # --- 专属控制台 ---
-        with st.expander("⚙️ 看板设置 (分析区间选择)", expanded=True):
-            try:
-                df_dates = product_db.select_table("SELECT MIN(date) as min_date, MAX(date) as max_date FROM fund_stats")
-                min_db_date = pd.to_datetime(df_dates['min_date'].iloc[0]).date()
-                max_db_date = pd.to_datetime(df_dates['max_date'].iloc[0]).date()
-            except:
-                min_db_date = pd.to_datetime("2026-01-01").date()
-                max_db_date = pd.to_datetime("today").date()
-
-            col_d1, col_d2 = st.columns([3, 1])
-            with col_d1:
-                date_range = st.date_input(
-                    "选择回溯区间",
-                    value=(min_db_date, max_db_date),
-                    min_value=min_db_date,
-                    max_value=max_db_date,
-                    label_visibility="collapsed"
-                )
-            with col_d2:
-                if st.button("🔄 刷新", use_container_width=True):
-                    st.rerun()
-
-        # --- 数据渲染 ---
-        if len(date_range) == 2:
-            start_date, end_date = date_range
-        else:
-            start_date, end_date = date_range[0], date_range[0]
-
-        query = f"SELECT * FROM fund_stats WHERE date >= '{start_date}' AND date <= '{end_date}' ORDER BY date ASC"
-        df_stats = product_db.select_table(query)
-
-        if not df_stats.empty:
-            df_stats['date'] = pd.to_datetime(df_stats['date'])
-            latest = df_stats.iloc[-1]
-
-            daily_return_pct = 0.0
-            if len(df_stats) > 1:
-                prev = df_stats.iloc[-2]
-                daily_return_pct = (latest['unit_nav'] / prev['unit_nav'] - 1) * 100
-
-            st.subheader(f"📊 核心指标 ({latest['date'].strftime('%Y-%m-%d')})")
-            m1, m2, m3 = st.columns(3)
-            m1.metric("单位净值", f"{latest['unit_nav']:.4f}")
-            m2.metric("资产净值", f"¥ {latest['net_asset'] / 10000:,.2f} 万")
-            m3.metric(
-                "区间末日收益",
-                f"{daily_return_pct:.2f}%",
-                f"{daily_return_pct:.2f}%",
-                delta_color="normal" if daily_return_pct >= 0 else "inverse"
-            )
-
-            st.markdown("---")
-            fig_nav = px.line(df_stats, x='date', y='unit_nav', title="单位净值曲线", template="plotly_white",
-                              markers=True)
-            st.plotly_chart(fig_nav, use_container_width=True)
-        else:
-            st.warning(f"⚠️ 区间 {start_date} 至 {end_date} 无净值数据。")
-
-    # ---------------------------------
-    # Tab 2: 数据集
-    # ---------------------------------
-    elif selected_tab == "🗄️ 数据集":
-        st.title("底层数据库映射")
-        st.caption("这里只展示纯粹的数据集，无须设置日期过滤。")
-
-        st.subheader("1. 每日统计表 (fund_stats)")
-        df_stats_all = product_db.select_table("SELECT * FROM fund_stats ORDER BY date DESC LIMIT 100")
-        st.dataframe(df_stats_all, use_container_width=True, height=200)
-
-        st.subheader("2. 持仓明细表 (daily_holdings)")
-        df_holdings_all = product_db.select_table("SELECT * FROM daily_holdings ORDER BY date DESC LIMIT 300")
-        st.dataframe(
-            df_holdings_all.style.background_gradient(subset=['daily_pnl'], cmap='RdYlGn'),
-            use_container_width=True,
-            height=300
-        )
-
-    # ---------------------------------
-    # Tab 3: 知识库
-    # ---------------------------------
-    elif selected_tab == "📚 知识库":
-        st.title("投研知识库 (RAG)")
-        st.caption("准备接入的非结构化数据池：包括研报、宏观政策及会议纪要。")
-
-        mock_data = pd.DataFrame({
-            "文档类型": ["宏观研报", "行业深度", "会议纪要", "政策文件", "新闻资讯"],
-            "数量": [120, 85, 45, 30, 210]
-        })
-        fig_kb = px.pie(mock_data, values="数量", names="文档类型", hole=0.4, title="当前知识库文档分布 (预览)")
-        st.plotly_chart(fig_kb, use_container_width=True)
-
-    # ---------------------------------
-    # Tab 4: 技能库
-    # ---------------------------------
-    elif selected_tab == "🛠️ 技能库":
-        st.title("Agent 技能面板")
-        st.caption("当前挂载给大语言模型的可执行工具列表。")
-
-        tools_list = [get_current_datetime, fetch_financial_data]
-        for tool in tools_list:
-            with st.expander(f"🔧 **{tool.__name__}**", expanded=True):
-                st.code(f"def {tool.__name__}():\n    ...", language="python")
-                doc = tool.__doc__ or "暂无说明"
-                st.markdown(f"**功能说明:**\n{doc.strip()}")
-
-# ==========================================
-# 右侧区域：Gemini 对话窗口 (全局保持不变)
-# ==========================================
-with col_right:
-    st.subheader("🤖 投研 Agent")
-
-    if "gemini_client" not in st.session_state:
-        st.session_state.gemini_client = genai.Client()
-
-    if "messages" not in st.session_state:
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+    # 安全地尝试从数据库加载最近的历史记录
+    try:
         history_from_db = product_db.load_last_messages(limit=30)
-        st.session_state.messages = history_from_db if history_from_db else []
-        welcome_text = "欢迎回来，Tian。历史记录已同步。" if history_from_db else "你好！我是你的投研助手。开始我们的第一次分析吧？"
+        if history_from_db:
+            st.session_state.messages = history_from_db
+    except Exception:
+        pass # 如果数据库没建表或出问题，默默忽略，不阻塞UI渲染
+
+    # 初始化打招呼
+    if not st.session_state.messages:
+        welcome_text = "你好！我是你的专属投研助手。你可以问我市场行情，或是让我帮忙进行数据查询和整理。\n\n**建议的问题:** \n- 查询上证指数今日的行情数据 \n- 总结最近的金融动态"
         st.session_state.messages.append({"role": "assistant", "content": welcome_text})
 
-    if "chat_session" not in st.session_state:
-        # 正确映射角色：将本地的 assistant 映射为 model
-        gemini_history = []
-        for m in st.session_state.messages:
-            api_role = "model" if m['role'] == "assistant" else "user"
-            gemini_history.append(types.Content(role=api_role, parts=[types.Part(text=m['content'])]))
+if "chat_session" not in st.session_state:
+    # 映射角色：将本地的历史记录映射为 API 格式
+    gemini_history = []
+    
+    # 构建 API 期待的历史记录（抛弃系统默认提示语句避免API报错）
+    for m in st.session_state.messages:
+        if m['content'].startswith("你好！我是你的专属投研助手"):
+            continue
+        api_role = "model" if m['role'] == "assistant" else "user"
+        gemini_history.append(types.Content(role=api_role, parts=[types.Part(text=m['content'])]))
 
-        st.session_state.chat_session = st.session_state.gemini_client.chats.create(
-            model="gemini-2.5-flash",
-            history=gemini_history,
-            config=types.GenerateContentConfig(
-                tools=[get_current_datetime, fetch_financial_data],
-                temperature=0.2,
-                system_instruction="""
-                你是一个专业的量化投研助手。你可以使用工具查询客观数据来辅助分析。回答要简明扼要。
-                在处理任何与时间相关的查询前，请务必先调用 get_current_datetime 校准当前日期。
-                """
+    st.session_state.chat_session = st.session_state.gemini_client.chats.create(
+        model="gemini-2.5-flash",
+        history=gemini_history,
+        config=types.GenerateContentConfig(
+            tools=[get_current_datetime, fetch_financial_data, scrape_and_summarize_report],
+            temperature=0.2,
+            system_instruction=(
+                "你是一个具备高阶数据查询能力的顶尖量化投研助手。\n"
+                "你可以通过工具查询市场行情数据辅助作答。\n"
+                "回答要求：极其专业、简明扼要、排版工整漂亮（多使用Markdown的加粗、列表）。\n"
+                "规则：处理时间相关问题时，务必先调用 get_current_datetime 工具以获取当下的精确时间。\n"
             )
         )
+    )
 
-    chat_container = st.container(height=650)
-    with chat_container:
-        for msg in st.session_state.messages:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
+# ==========================================
+# 渲染聊天记录
+# ==========================================
+chat_container = st.container()
+with chat_container:
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
 
-    if prompt := st.chat_input("询问行情、因子表现或数据查询..."):
-        st.session_state.messages.append({"role": "user", "content": prompt})
+# ==========================================
+# 处理用户输入
+# ==========================================
+if prompt := st.chat_input("询问行情、因子表现或数据查询..."):
+    # 1. 打印用户问题
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    try:
         product_db.save_chat_message("user", prompt)
+    except Exception:
+        pass
+        
+    with st.chat_message("user"):
+        st.markdown(prompt)
 
-        with chat_container:
-            with st.chat_message("user"):
-                st.markdown(prompt)
-
-            with st.chat_message("assistant"):
+    # 2. 调用大模型并展示回复
+    with st.chat_message("assistant"):
+        try:
+            with st.spinner("思考与检索数据中..."):
+                response = st.session_state.chat_session.send_message(prompt)
+                ans = response.text
+                st.markdown(ans)
+                
+                st.session_state.messages.append({"role": "assistant", "content": ans})
                 try:
-                    with st.spinner("数据检索与思考中..."):
-                        response = st.session_state.chat_session.send_message(prompt)
-                        ans = response.text
-                        st.markdown(ans)
-
-                        st.session_state.messages.append({"role": "assistant", "content": ans})
-                        product_db.save_chat_message("assistant", ans)
-                except Exception as e:
-                    st.error(f"API 调用出错: {e}")
+                    product_db.save_chat_message("assistant", ans)
+                except Exception:
+                    pass
+        except Exception as e:
+            error_msg = f"API 调用出错或超时: {str(e)}"
+            st.error(error_msg)
+            # 保存错误信息至 session (供调试)
+            st.session_state.messages.append({"role": "assistant", "content": f"⚠️ 系统异常: {error_msg}"})
