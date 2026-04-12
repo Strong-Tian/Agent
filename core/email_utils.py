@@ -1,10 +1,13 @@
 import imaplib
 import email
+import os.path
 import sys
+import re
 from email.header import decode_header
 from dotenv import load_dotenv
 from core.dateutils import *
 from core.config import *
+import pandas as pd
 
 
 load_dotenv()  # 读取 .env 文件中的变量到环境变量
@@ -143,7 +146,7 @@ def process_mailbox(server, subject_filter, download_dir, base_date):
     print(f"\n处理完成。共找到 {matched_count} 封匹配的邮件。")
 
 
-def daily_run_download_valuation_table(base_date: date = last_weekday):
+def download_single_day_valuation_table(base_date: date = last_weekday):
     """
     每个交易日下班前下载前一个交易日的估值表
     Args:
@@ -161,22 +164,65 @@ def daily_run_download_valuation_table(base_date: date = last_weekday):
         print(f"连接/登录失败: {e}")
         sys.exit(1)
 
-    tags_map = {
-        "【基金估值表】SBHY97_易方达资产衡益1号集合资产管理计划_资产估值表": "hengyi"
-    }
+    product_names = ["hengyi", "yanyi"]
+
+    def get_email_subject(name):
+        if name == "hengyi":
+            return f"SBHY97_易方达资产衡益1号集合资产管理计划_资产估值表_{base_date.strftime('%Y%m%d')}_4级"
+        elif name == "yanyi":
+            return f"易方达资产衍弈1号单一资产管理计划_委托资产估值表_{base_date.strftime('%Y%m%d')}"
+        else:
+            raise RuntimeError(f"产品{name}尚未支持。")
 
     try:
-        for tag, sub_dir in tags_map.items():
-            subject = f"{tag}_{base_date.strftime('%Y%m%d')}_4级"
-            process_mailbox(server, subject, os.path.join(DATA_DIR, sub_dir, "valuation_table"), base_date)
+        for product_name in product_names:
+            subject = get_email_subject(product_name)
+            process_mailbox(server, subject, os.path.join(DATA_DIR, product_name, "valuation_table"), base_date)
     finally:
         server.logout()
         print("已断开连接。")
 
 
-# # 按天生成
-# date_range = pd.date_range(start='2025-10-29', end=last_weekday.strftime("%Y-%m-%d"), freq='D')
+def find_max_date_in_directory(directory_path):
+    """
+    在指定目录下查找符合特定格式的文件，并返回其中日期最大的日期字符串。
+    文件格式示例：SBHY97_易方达资产衡益1号集合资产管理计划_资产估值表_20260302_4级
+    日期格式：YYYYMMDD
+    """
+    # 正则表达式匹配文件名中的8位日期数字
+    # 假设日期部分由下划线分隔，且固定为8位数字
+    date_pattern = re.compile(r'.*_(\d{8})_.*')
+
+    max_date_str = None
+
+    try:
+        files = os.listdir(directory_path)
+    except FileNotFoundError:
+        return f"错误：目录 '{directory_path}' 不存在。"
+    except PermissionError:
+        return f"错误：没有权限访问目录 '{directory_path}'。"
+
+    for filename in files:
+        match = date_pattern.match(filename)
+        if match:
+            date_str = match.group(1)
+            # 简单的字符串比较即可，因为格式是 YYYYMMDD
+            if max_date_str is None or date_str > max_date_str:
+                max_date_str = date_str
+
+    return max_date_str
+
+
+def daily_run_download_valuation_table():
+    current_max_date = find_max_date_in_directory(os.path.join(DATA_DIR, "hengyi", "valuation_table"))
+    date_range = pd.date_range(start=current_max_date, end=last_weekday.strftime("%Y-%m-%d"), freq='D', inclusive='right')
+    for d in date_range:
+        download_single_day_valuation_table(d.date())
+
+
+# 按天生成
+# date_range = pd.date_range(start='2025-10-31', end=last_weekday.strftime("%Y-%m-%d"), freq='D')
 # print(date_range)
 # for d in date_range:
-#     daily_run_download_valuation_table(d.date())
+#     download_single_day_valuation_table(d.date())
 

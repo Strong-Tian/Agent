@@ -36,12 +36,40 @@ class ProductDB:
                 daily_pnl REAL,                 -- 每日盈亏
                 asset_class TEXT,               -- 资产类别 (如: 权益、债券、商品、其他)
                 asset_type TEXT,                -- 资产类型 (如: 公募基金、私募基金、回购、期货期权)
+                net_asset REAL,                 -- 资产净值
                 PRIMARY KEY (date, ticker, long_short)
             )
         ''')
 
+        # 3. 创建每日子策略净值 (strategy_daily_nav)
+        self.cursor.execute(f'''
+            CREATE TABLE IF NOT EXISTS {product_name}_strategy_navs (
+                date TEXT,                      -- 交易日 (如: 20260303)
+                strategy_name TEXT,
+                strategy_notional REAL,
+                nav REAL,
+                pnl REAL,
+                daily_return REAL,
+                PRIMARY KEY (date, strategy_name)
+            )
+        ''')
+
+        # 4. 创建基准净值 (benchmark_daily_nav)
+        self.cursor.execute(f'''
+            CREATE TABLE IF NOT EXISTS {product_name}_benchmark_navs (
+                date TEXT,                      -- 交易日 (如: 20260303)
+                strategy_name TEXT,
+                nav REAL,
+                daily_return REAL,
+                PRIMARY KEY (date, strategy_name)
+            )
+        ''')
+
         self.conn.commit()
-        print(f"数据库初始化成功，{product_name}_fund_stats, {product_name}_daily_holdings 表已就绪。")
+        print(f"""
+            数据库初始化成功，{product_name}_fund_stats, {product_name}_daily_holdings,
+            {product_name}_strategy_navs, {product_name}_benchmark_navs 表已就绪。
+        """)
 
     def create_xtrade_table(self, product_name: str):
 
@@ -60,7 +88,6 @@ class ProductDB:
 
         self.conn.commit()
         print(f"数据库初始化成功，{product_name}_xtrade_daily_holdings, 表已就绪。")
-
 
     def add_column_to_table(self, table_name:str, column_name: str):
         try:
@@ -86,11 +113,38 @@ class ProductDB:
             print(df.to_string(index=False))  # index=False 让输出更简洁
 
     def select_table(self, query: str):
-        return pd.read_sql(query, self.conn)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return pd.read_sql(query, conn)
+        finally:
+            conn.close()
 
-    def execute(self, query: str):
-        self.cursor.execute(query)
-        self.conn.commit()
+    def execute(self, sql, params=None):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            cursor = conn.cursor()
+            if params:
+                cursor.execute(sql, params)
+            else:
+                cursor.execute(sql)
+            conn.commit()
+            print(f"✅ SQL执行成功: {sql[:50]}...")
+        except Exception as e:
+            conn.rollback()
+            print(f"❌ SQL执行失败: {e}")
+        finally:
+            conn.close()
+            
+    def table_exists(self, table_name):
+        """Check if a table exists in the database"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT name FROM sqlite_master WHERE type='table' AND name='{table_name}'
+        """)
+        result = cursor.fetchone()
+        conn.close()
+        return result is not None
 
     def upsert_to_sqlite(self, df, table_name, mode='ignore'):
         """
@@ -116,29 +170,31 @@ class ProductDB:
             # 2. 获取列名，用于构建 SQL
             columns = ", ".join(df.columns)
 
-            # 3. 根据模式构建 SQL
-            if mode == 'ignore':
-                # 冲突时什么都不做
-                sql = f"INSERT OR IGNORE INTO {table_name} ({columns}) SELECT {columns} FROM {temp_table}"
-            else:
-                # 冲突时更新 (Upsert)
-                # 注意：这要求目标表必须定义了 PRIMARY KEY
-                update_pairs = ", ".join([f"{col} = excluded.{col}" for col in df.columns])
-                sql = f"""
-                INSERT INTO {table_name} ({columns}) 
-                SELECT {columns} FROM {temp_table}
-                ON CONFLICT DO UPDATE SET {update_pairs}
-                """
-
-            # 4. 执行并提交
+            # 3. 检查表是否存在
             cursor = conn.cursor()
-            cursor.execute(sql)
-            changes = conn.total_changes
-            conn.commit()
+            cursor.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table_name}'")
+            table_exists = cursor.fetchone() is not None
 
-            # 5. 清理临时表
-            cursor.execute(f"DROP TABLE IF EXISTS {temp_table}")
-            print(f"✅ {table_name}: 成功处理数据。数据库受影响行数: {changes}")
+            if not table_exists:
+                # 表不存在，直接重命名临时表
+                cursor.execute(f"ALTER TABLE {temp_table} RENAME TO {table_name}")
+                print(f"✅ {table_name}: 表已创建并插入数据。")
+            else:
+                # 表已存在，执行插入操作
+                if mode == 'ignore':
+                    # 冲突时什么都不做
+                    sql = f"INSERT OR IGNORE INTO {table_name} ({columns}) SELECT {columns} FROM {temp_table}"
+                else:
+                    # 冲突时替换
+                    sql = f"REPLACE INTO {table_name} ({columns}) SELECT {columns} FROM {temp_table}"
+                
+                cursor.execute(sql)
+                conn.commit()
+                changes = conn.total_changes
+                print(f"✅ {table_name}: 成功处理数据。数据库受影响行数: {changes}")
+                
+                # 清理临时表
+                cursor.execute(f"DROP TABLE IF EXISTS {temp_table}")
 
         except Exception as e:
             conn.rollback()
@@ -168,16 +224,6 @@ class AgentDB:
                         content TEXT
                     )
                 ''')
-                
-        # 新增研究知识库表
-        self.cursor.execute('''
-                    CREATE TABLE IF NOT EXISTS research_kb (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        timestamp DATETIME DEFAULT (datetime('now', 'localtime')),
-                        source_url TEXT,
-                        summary TEXT
-                    )
-                ''')
 
         self.conn.commit()
         print("数据库初始化成功, chat_history 表已就绪。")
@@ -194,31 +240,29 @@ class AgentDB:
         df = pd.read_sql(query, self.conn)
         # 因为是倒序读取，返回给 UI 前需要翻转回来
         return df.iloc[::-1].to_dict('records')
-        
-    def insert_knowledge(self, source_url: str, summary: str):
-        """写入研报一句话总结到知识库"""
-        query = "INSERT INTO research_kb (source_url, summary) VALUES (?, ?)"
-        self.cursor.execute(query, (source_url, summary))
-        self.conn.commit()
-        print(f"✅ 知识库已收录来自 {source_url} 的总结。")
 
 
 product_db = ProductDB()
-# product_db.create_table("hengyi")
+# product_db.create_xtrade_table("yanyi")
 # product_db.create_xtrade_table("hengyi")
 # product_db.print_table_preview("hengyi_xtrade_daily_holdings")
 
 # db.print_table_preview("fund_stats")
 # db.print_table_preview("daily_holdings")
 #
-# arg = f" DELETE FROM hengyi_xtrade_daily_holdings "
+# arg = f" DELETE FROM hengyi_strategy_navs "
 # product_db.execute(arg)
 
-# arg = "DROP TABLE hengyi_daily_holdings "
+# arg = """ DROP TABLE hengyi_strategy_navs """
 # product_db.execute(arg)
+
 # product_db.create_table("hengyi")
-# product_db.print_table_preview("hengyi_daily_holdings")
-
+# product_db.print_table_preview("hengyi_strategy_navs")
+# product_db.print_table_preview("hengyi_xtrade_daily_holdings")
+# arg = f"SELECT * FROM hengyi_strategy_navs"
 # df = product_db.select_table(arg)
-# df.to_excel("hengyi_xtrade_daily_holdings.xlsx")
+# a = 1
+# arg = " SELECT * FROM hengyi_daily_holdings "
+# df = product_db.select_table(arg)
+# df.to_excel("hengyi_daily_holdings.xlsx")
 # # a = 1
